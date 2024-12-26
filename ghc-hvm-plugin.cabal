@@ -1,0 +1,21 @@
+cabal-version:       >=1.10
+name:                ghc-hvm-plugin
+version:             0.1.0.0
+synopsis:            Minimal GHC plugin to generate HVM IR
+description:         This project is an experimental plugin that tries to convert Haskell Core into HVM IR.
+license:             Apache-2.0
+license-file:        LICENSE
+author:              "David Webster"
+maintainer:          "dwebster182@gmail.com"
+category:            Language
+build-type:          Simple
+
+library
+  exposed-modules:     HvmPlugin
+  -- GHC gives us access to all the plugin & Core stuff
+  build-depends:       
+    base >=4.14 && <5,
+    ghc >=9.0 
+  hs-source-dirs:      src
+  default-language:     Haskell2010
+

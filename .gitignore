@@ -1,0 +1,13 @@
+dist-newstyle/
+.cabal-sandbox/
+cabal.project.local
+cabal.project.freeze
+*.hi
+*.o
+*.dyn_o
+*.dyn_hi
+*.so
+*.dylib
+*.dll
+.stack-work/
+
