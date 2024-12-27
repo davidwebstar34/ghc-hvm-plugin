@@ -7,6 +7,7 @@ An experimental GHC plugin to translate Haskell Core into HVM IR.
 ```bash
 cabal update
 cabal build
+cabal install --lib --force-reinstalls
 
 ## Goals
 
