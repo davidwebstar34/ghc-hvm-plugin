@@ -22,3 +22,4 @@ cabal install --lib --force-reinstalls
 
 [Apache-2.0](./LICENSE) or whichever you choose
 
+ghc Test -jplugin=HvmPlugin

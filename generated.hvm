@@ -1,0 +1,46 @@
+-- prelude.hvm
+
+-- We'll define a naive "plus" function that tries to add two numbers.
+-- Real code would require more robust net rewriting logic.
+
+@plus = plus_root
+
+-- The 'Num a' is our basic integer node, here we do a direct match:
+--   (plus (Num x) (Num y)) => (Num (x + y))
+-- This is pseudo code for demonstration; HVM might parse it, or it might require
+-- more explicit net patterns. But let's try:
+
+&! @plus_root ~ ( (Num x) (Num y) )
+  => (Num [ x + y ])
+
+-- That means if we see (plus (Num 2) (Num 3)), we rewrite to (Num 5).
+
+-- We'll define a main fallback so we don't get parse errors if there's no user @main:
+@main = fallback_main
+&! @fallback_main ~ ("No user-defined @main found in code")
+
+
+
+-- Begin user-generated code --
+
+@$trModule = $trModule_root
+&! @$trModule_root ~ (/* unhandled expr */)
+
+@$trModule = $trModule_root
+&! @$trModule_root ~ ((TrNameS $trModule))
+
+@$trModule = $trModule_root
+&! @$trModule_root ~ (/* unhandled expr */)
+
+@$trModule = $trModule_root
+&! @$trModule_root ~ ((TrNameS $trModule))
+
+@$trModule = $trModule_root
+&! @$trModule_root ~ (((Module $trModule) $trModule))
+
+@inc = inc_root
+&! @inc_root ~ ({ x => ((((+ /* unhandled expr */) $fNumInt) x) (I# (Num 1))) })
+
+@myTopVal = myTopVal_root
+&! @myTopVal_root ~ (((((+ /* unhandled expr */) $fNumInt) (I# (Num 41))) (I# (Num 1))))
+

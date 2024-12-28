@@ -1,103 +1,89 @@
 {-# LANGUAGE OverloadedStrings #-}
-
 module HvmPlugin (plugin) where
 
 import GHC.Plugins
+import System.Directory (doesFileExist)
 
--- | The plugin entry point
 plugin :: Plugin
 plugin = defaultPlugin
   { installCoreToDos = install
   , pluginRecompile  = purePlugin
   }
 
--- | Insert our custom pass into GHC's pipeline
 install :: [CommandLineOption] -> [CoreToDo] -> CoreM [CoreToDo]
 install _ todos = do
   putMsgS "Hello from ghc-hvm-plugin! (install)"
   let myPass = CoreDoPluginPass "HVM-Converter" passHvm
   return (todos ++ [myPass])
 
--- | Our pass over the whole module's 'CoreProgram'
-{- passHvm :: ModGuts -> CoreM ModGuts
+passHvm :: ModGuts -> CoreM ModGuts
 passHvm guts = do
-  let binds = mg_binds guts  -- all top-level Core binds
+  putMsgS ">> passHvm: Generating .hvm code..."
 
-  putMsgS ">> passHvm: Generating .hvm code from top-level binds..."
-  
-  -- We'll gather a big list of lines, then unify them into a single output.
-  let hvmLines = concatMap coreBindToHvm binds
+  -- 1) Attempt to read a prelude file that we ship with the plugin.
+  let preludeFile = "prelude.hvm"
+  preludeExists <- liftIO $ doesFileExist preludeFile
+  preludeCode <- if preludeExists 
+                   then liftIO (readFile preludeFile)
+                   else pure $ "-- No prelude.hvm found --\n"
 
-  let finalHvm = unlines hvmLines
+  -- 2) Translate all top-level binds in the current module.
+  let binds = mg_binds guts
+  let userHvmLines = concatMap coreBindToHvm binds
 
-  -- Write the file
+  -- Combine them with newlines.
+  let userHvmCode = unlines userHvmLines
+
+  -- 3) Final combined HVM code
+  let finalHvm = preludeCode
+              ++ "\n\n-- Begin user-generated code --\n\n"
+              ++ userHvmCode
+
+  -- 4) Write the final file
   writeFileViaGhc "generated.hvm" finalHvm
-
+  
   putMsgS ">> passHvm: Wrote 'generated.hvm'."
 
   return guts
--}
-
-passHvm :: ModGuts -> CoreM ModGuts
-passHvm guts = do
-  putMsgS ">> passHvm: Generating a *trivial* .hvm code..."
-  
-  let finalHvm = "@main = 42\n"
-  
-  -- Write the file
-  writeFileViaGhc "generated.hvm" finalHvm
-  
-  putMsgS ">> passHvm: Wrote 'generated.hvm' with '@main = 42'."
-  
-  return guts
 
 -----------------------------------------
---     Translating Binds & Expr
+-- Convert one CoreBind to HVM lines
 -----------------------------------------
-
 coreBindToHvm :: CoreBind -> [String]
 coreBindToHvm (NonRec b expr) =
-  let nameStr = occNameString . occName . varName $ b
-      -- For demonstration, let's see if it's a function with 1 lambdas, etc.
-      exprStr = coreExprToHvm expr
-  in [ "@"
-       ++ nameStr
-       ++ " = " 
-       ++ exprStr
-       , ""  -- blank line for readability
-     ]
+  let nameStr  = occNameString . occName . varName $ b
+      label    = "@" ++ nameStr
+      rootName = nameStr ++ "_root"
+  in
+    [ label ++ " = " ++ rootName
+    , "&! @" ++ rootName ++ " ~ (" ++ coreExprToHvm expr ++ ")"
+    , ""
+    ]
 
-coreBindToHvm (Rec binds) =
-  -- We'll just handle them individually for now, ignoring actual recursion:
-  concatMap (\(b, e) -> coreBindToHvm (NonRec b e)) binds
+coreBindToHvm (Rec pairs) =
+  concatMap (\(b,e) -> coreBindToHvm (NonRec b e)) pairs
 
--- | Convert a 'CoreExpr' to a string representing HVM code.
+-----------------------------------------
+-- Convert a CoreExpr to a pseudo-HVM expression
+-----------------------------------------
 coreExprToHvm :: CoreExpr -> String
 coreExprToHvm expr =
   case expr of
-    Var v         -> varToHvm v
-    Lit l         -> litToHvm l
-    App f x       -> "(App " ++ coreExprToHvm f ++ " " ++ coreExprToHvm x ++ ")"
-    Lam b body    -> let vStr = varToHvm b
-                     in "{ " ++ vStr ++ " => " ++ coreExprToHvm body ++ " }"
-    Let {}        -> "/* Let not handled yet */"
-    Case {}       -> "/* Case not handled yet */"
-    Cast e _      -> coreExprToHvm e  -- ignoring casts for now
-    Tick _ e      -> coreExprToHvm e  -- ignoring ticks for now
-    Type _        -> "/* Type expr ignored */"
-    Coercion _    -> "/* Coercion ignored */"
-
-varToHvm :: Var -> String
-varToHvm v = "Var_" ++ occNameString (occName (varName v))
-
-litToHvm :: Literal -> String
-litToHvm lit = case lit of
-  LitNumber _ i -> "(LitNumber " ++ show i ++ ")"
-  _               -> "(UnsupportedLiteral)"
+    Var v ->
+      let vstr = occNameString (occName (varName v))
+      in vstr
+    Lit (LitNumber _ i) ->
+      "(Num " ++ show i ++ ")"
+    App f x ->
+      "(" ++ coreExprToHvm f ++ " " ++ coreExprToHvm x ++ ")"
+    Lam b body ->
+      let bstr = occNameString (occName (varName b))
+      in "{ " ++ bstr ++ " => " ++ coreExprToHvm body ++ " }"
+    _ ->
+      "/* unhandled expr */"
 
 -----------------------------------------
---     Helper to write a file
+-- Write file from CoreM
 -----------------------------------------
 writeFileViaGhc :: FilePath -> String -> CoreM ()
-writeFileViaGhc path content =
-  liftIO $ writeFile path content
+writeFileViaGhc path content = liftIO $ writeFile path content
