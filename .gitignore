@@ -1,3 +1,4 @@
+.DS_Store
 dist-newstyle/
 .cabal-sandbox/
 cabal.project.local
@@ -10,4 +11,3 @@ cabal.project.freeze
 *.dylib
 *.dll
 .stack-work/
-
