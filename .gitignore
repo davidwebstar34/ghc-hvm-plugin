@@ -3,6 +3,7 @@ dist-newstyle/
 .cabal-sandbox/
 cabal.project.local
 cabal.project.freeze
+generated.hvm
 *.hi
 *.o
 *.dyn_o

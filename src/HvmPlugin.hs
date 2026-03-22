@@ -2,21 +2,41 @@
 module HvmPlugin (plugin) where
 
 import Control.Applicative ((<|>))
+import Control.Monad (foldM, forM_)
 import Data.Char (isAlphaNum, isDigit)
 import Data.List (find, intercalate, isPrefixOf)
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import GHC.Plugins
 import System.Directory (doesFileExist)
 
 data RenderedBinding = RenderedBinding
   { renderedName :: String
+  , renderedArity :: Int
   , renderedExpr :: RenderedExpr
+  , renderedCore :: String
   }
 
 data RenderedExpr = RenderedExpr
   { renderedCode :: String
   , renderedLossy :: Bool
   }
+
+data EvalContext = EvalContext
+  { evalTopLevelBindings :: Map.Map String CoreExpr
+  , evalLocalBindings :: [(Var, KnownValue)]
+  , evalActiveBindings :: Set.Set String
+  }
+
+data KnownValue
+  = KnownClosure EvalContext Var CoreExpr
+  | KnownInt Integer
+
+data IntOp
+  = AddOp
+  | MulOp
+  | SubOp
+  deriving (Eq)
 
 plugin :: Plugin
 plugin = defaultPlugin
@@ -39,14 +59,19 @@ passHvm options guts = do
   let userBindings =
         filter (not . isInternalBinding . fst) $
         concatMap flattenBind (mg_binds guts)
+      topLevelBindings =
+        Map.fromList $
+          map
+            (\(binder, expr) -> (sanitizeName (occNameString (occName (varName binder))), expr))
+            userBindings
       knownBindingNames =
         Set.fromList $
           map (sanitizeName . occNameString . occName . varName . fst) userBindings
       renderedBindings =
-        map (renderTopLevelBinding knownBindingNames) userBindings
+        map (renderTopLevelBinding topLevelBindings knownBindingNames) userBindings
       entryBinding = pickEntryBinding renderedBindings
       degradedBindings =
-        [ renderedName binding
+        [ binding
         | binding <- renderedBindings
         , renderedLossy (renderedExpr binding)
         ]
@@ -72,10 +97,16 @@ passHvm options guts = do
 
   if null degradedBindings
     then pure ()
-    else
+    else do
       putMsgS $
         "ghc-hvm-plugin: used lossy placeholders for "
-          ++ intercalate ", " degradedBindings
+          ++ intercalate ", " (map renderedName degradedBindings)
+      forM_ degradedBindings $ \binding ->
+        putMsgS $
+          "ghc-hvm-plugin: lossy Core for "
+            ++ renderedName binding
+            ++ " => "
+            ++ renderedCore binding
 
   pure guts
 
@@ -91,16 +122,35 @@ isInternalBinding binder =
       '$' : _ -> True
       _ -> False
 
-renderTopLevelBinding :: Set.Set String -> (Var, CoreExpr) -> RenderedBinding
-renderTopLevelBinding knownBindingNames (binder, expr) =
-  RenderedBinding
-    { renderedName = sanitizeName (occNameString (occName (varName binder)))
-    , renderedExpr = renderExpr knownBindingNames expr
-    }
+renderTopLevelBinding :: Map.Map String CoreExpr -> Set.Set String -> (Var, CoreExpr) -> RenderedBinding
+renderTopLevelBinding topLevelBindings knownBindingNames (binder, expr) =
+  let bindingName = sanitizeName (occNameString (occName (varName binder)))
+      loweredLambdaExpr = lowerLambdaBinding expr
+      evaluatedExpr =
+        case evalExpr initialEvalContext expr of
+          Just (KnownInt value) -> Just (exactExpr (show value))
+          _ -> Nothing
+      initialEvalContext =
+        EvalContext
+          { evalTopLevelBindings = topLevelBindings
+          , evalLocalBindings = []
+          , evalActiveBindings = Set.singleton bindingName
+          }
+   in RenderedBinding
+        { renderedName = bindingName
+        , renderedArity = length (fst (collectLambdaBinders (stripExpr expr)))
+        , renderedExpr =
+            maybe
+              (maybe (renderExpr knownBindingNames expr) id evaluatedExpr)
+              id
+              loweredLambdaExpr
+        , renderedCore = showSDocUnsafe (ppr expr)
+        }
 
 pickEntryBinding :: [RenderedBinding] -> Maybe RenderedBinding
 pickEntryBinding bindings =
   find ((== "main") . renderedName) bindings
+    <|> find (\binding -> renderedArity binding == 0 && not (renderedLossy (renderedExpr binding))) bindings
     <|> find (not . renderedLossy . renderedExpr) bindings
     <|> case bindings of
       [] -> Nothing
@@ -149,6 +199,131 @@ renderApp knownBindingNames expr =
             [] -> lossyExpr
             renderedTerms -> foldl1 applyExpr renderedTerms
 
+lowerLambdaBinding :: CoreExpr -> Maybe RenderedExpr
+lowerLambdaBinding expr = do
+  let (binders, body) = collectLambdaBinders (stripExpr expr)
+  if null binders
+    then Nothing
+    else do
+      let argumentNames = map binderNameText binders
+          bodyEnv = Map.fromList (zip argumentNames argumentNames)
+      bodyCode <- lowerLambdaBody bodyEnv body
+      pure $ exactExpr ("(" ++ bodyCode ++ " " ++ renderArgumentPattern argumentNames ++ ")")
+
+collectLambdaBinders :: CoreExpr -> ([Var], CoreExpr)
+collectLambdaBinders = go []
+  where
+    go binders (Lam binder body) = go (binders ++ [binder]) body
+    go binders other = (binders, other)
+
+lowerLambdaBody :: Map.Map String String -> CoreExpr -> Maybe String
+lowerLambdaBody bodyEnv expr =
+  case stripExpr expr of
+    Var var
+      | isTyVar var || isCoVar var -> Nothing
+      | isLocalVar var ->
+          let nameText = binderNameText var
+           in Just (Map.findWithDefault nameText nameText bodyEnv)
+      | otherwise -> Nothing
+    Lit literal ->
+      case literal of
+        LitNumber _ value -> Just (show value)
+        _ -> Nothing
+    App _ _ -> lowerLambdaApp bodyEnv expr
+    Let (NonRec binder rhs) body -> do
+      rhsCode <- lowerLambdaBody bodyEnv rhs
+      lowerLambdaBody (Map.insert (binderNameText binder) rhsCode bodyEnv) body
+    Case scrutinee binder _ [Alt DEFAULT [] rhs] -> do
+      scrutineeCode <- lowerLambdaBody bodyEnv scrutinee
+      lowerLambdaBody (Map.insert (binderNameText binder) scrutineeCode bodyEnv) rhs
+    Cast inner _ -> lowerLambdaBody bodyEnv inner
+    Tick _ inner -> lowerLambdaBody bodyEnv inner
+    _ -> Nothing
+
+lowerLambdaApp :: Map.Map String String -> CoreExpr -> Maybe String
+lowerLambdaApp bodyEnv expr =
+  let (funExpr, rawArgs) = collectAppArgs (stripExpr expr)
+      args = filter (not . isErasedArg) rawArgs
+   in case stripExpr funExpr of
+        Var var ->
+          case occNameString (occName (varName var)) of
+            "I#" ->
+              case args of
+                [arg] -> lowerLambdaBody bodyEnv arg
+                _ -> Nothing
+            "+" -> lowerLambdaIntOp bodyEnv AddOp (dropDictionaryArgument args)
+            "-" -> lowerLambdaIntOp bodyEnv SubOp (dropDictionaryArgument args)
+            "*" -> lowerLambdaIntOp bodyEnv MulOp (dropDictionaryArgument args)
+            "+#" -> lowerLambdaIntOp bodyEnv AddOp args
+            "-#" -> lowerLambdaIntOp bodyEnv SubOp args
+            "*#" -> lowerLambdaIntOp bodyEnv MulOp args
+            _ -> Nothing
+        _ -> Nothing
+
+lowerLambdaIntOp :: Map.Map String String -> IntOp -> [CoreExpr] -> Maybe String
+lowerLambdaIntOp bodyEnv intOp args =
+  case args of
+    [leftExpr, rightExpr] -> do
+      leftCode <- lowerLambdaBody bodyEnv leftExpr
+      rightCode <- lowerLambdaBody bodyEnv rightExpr
+      renderLambdaIntOp intOp leftExpr leftCode rightExpr rightCode
+    _ -> Nothing
+
+renderLambdaIntOp :: IntOp -> CoreExpr -> String -> CoreExpr -> String -> Maybe String
+renderLambdaIntOp intOp leftExpr leftCode rightExpr rightCode =
+  case (extractIntLiteral leftExpr, extractIntLiteral rightExpr) of
+    (Just leftValue, Just rightValue) ->
+      Just . show $
+        case intOp of
+          AddOp -> leftValue + rightValue
+          MulOp -> leftValue * rightValue
+          SubOp -> leftValue - rightValue
+    (Nothing, Just rightValue) ->
+      Just $ renderRightConstantOp intOp rightValue leftCode
+    (Just leftValue, Nothing)
+      | intOp `elem` [AddOp, MulOp] ->
+          Just $ renderRightConstantOp intOp leftValue rightCode
+    (Nothing, Nothing) ->
+      Just $
+        case intOp of
+          AddOp -> "$([+] $(" ++ leftCode ++ " " ++ rightCode ++ "))"
+          MulOp -> "$([*] $(" ++ leftCode ++ " " ++ rightCode ++ "))"
+          SubOp -> "$([-] $(" ++ leftCode ++ " " ++ rightCode ++ "))"
+    _ -> Nothing
+
+renderRightConstantOp :: IntOp -> Integer -> String -> String
+renderRightConstantOp intOp value termCode =
+  "$(["
+    ++ case intOp of
+      AddOp -> "+" ++ show value
+      MulOp -> "*" ++ show value
+      SubOp -> ":-" ++ show value
+    ++ "] "
+    ++ termCode
+    ++ ")"
+
+extractIntLiteral :: CoreExpr -> Maybe Integer
+extractIntLiteral expr =
+  case stripExpr expr of
+    Lit (LitNumber _ value) -> Just value
+    App fun arg
+      | Var var <- stripExpr fun
+      , occNameString (occName (varName var)) == "I#" ->
+          extractIntLiteral arg
+    _ -> Nothing
+
+renderArgumentPattern :: [String] -> String
+renderArgumentPattern argumentNames =
+  case argumentNames of
+    [] -> "unit"
+    [argumentName] -> argumentName
+    argumentName : remainingArgumentNames ->
+      "(" ++ argumentName ++ " " ++ renderArgumentPattern remainingArgumentNames ++ ")"
+
+binderNameText :: Var -> String
+binderNameText binder =
+  sanitizeName (occNameString (occName (varName binder)))
+
 collectAppArgs :: CoreExpr -> (CoreExpr, [CoreExpr])
 collectAppArgs = go []
   where
@@ -173,6 +348,103 @@ applyExpr funExpr argExpr =
     { renderedCode = "(" ++ renderedCode funExpr ++ " " ++ renderedCode argExpr ++ ")"
     , renderedLossy = renderedLossy funExpr || renderedLossy argExpr
     }
+
+evalExpr :: EvalContext -> CoreExpr -> Maybe KnownValue
+evalExpr context expr =
+  case stripExpr expr of
+    Var var
+      | isTyVar var || isCoVar var -> Nothing
+      | isLocalVar var -> lookupLocalValue context var
+      | otherwise -> lookupTopLevelValue context (sanitizeName (occNameString (occName (varName var))))
+    Lit literal ->
+      case literal of
+        LitNumber _ value -> Just (KnownInt value)
+        _ -> Nothing
+    Lam binder body ->
+      Just (KnownClosure context binder body)
+    App _ _ -> evalApp context expr
+    Let (NonRec binder rhs) body -> do
+      rhsValue <- evalExpr context rhs
+      evalExpr
+        context
+          { evalLocalBindings = (binder, rhsValue) : evalLocalBindings context
+          }
+        body
+    Case scrutinee binder _ [Alt DEFAULT [] rhs] -> do
+      scrutineeValue <- evalExpr context scrutinee
+      evalExpr
+        context
+          { evalLocalBindings = (binder, scrutineeValue) : evalLocalBindings context
+          }
+        rhs
+    Cast inner _ -> evalExpr context inner
+    Tick _ inner -> evalExpr context inner
+    _ -> Nothing
+
+evalApp :: EvalContext -> CoreExpr -> Maybe KnownValue
+evalApp context expr =
+  let (funExpr, rawArgs) = collectAppArgs (stripExpr expr)
+      args = filter (not . isErasedArg) rawArgs
+   in case stripExpr funExpr of
+        Var var ->
+          case occNameString (occName (varName var)) of
+            "I#" ->
+              case args of
+                [arg] -> evalExpr context arg
+                _ -> Nothing
+            "+" -> evalIntPrimitive context (+) (dropDictionaryArgument args)
+            "-" -> evalIntPrimitive context (-) (dropDictionaryArgument args)
+            "*" -> evalIntPrimitive context (*) (dropDictionaryArgument args)
+            "+#" -> evalIntPrimitive context (+) args
+            "-#" -> evalIntPrimitive context (-) args
+            "*#" -> evalIntPrimitive context (*) args
+            _ -> applyEvaluatedFunction context funExpr args
+        _ -> applyEvaluatedFunction context funExpr args
+
+applyEvaluatedFunction :: EvalContext -> CoreExpr -> [CoreExpr] -> Maybe KnownValue
+applyEvaluatedFunction context funExpr args = do
+  funValue <- evalExpr context funExpr
+  argValues <- traverse (evalExpr context) args
+  foldM applyKnownValue funValue argValues
+
+applyKnownValue :: KnownValue -> KnownValue -> Maybe KnownValue
+applyKnownValue (KnownClosure capturedContext binder body) argValue =
+  evalExpr
+    capturedContext
+      { evalLocalBindings = (binder, argValue) : evalLocalBindings capturedContext
+      }
+    body
+applyKnownValue (KnownInt _) _ = Nothing
+
+evalIntPrimitive :: EvalContext -> (Integer -> Integer -> Integer) -> [CoreExpr] -> Maybe KnownValue
+evalIntPrimitive context operation args =
+  case args of
+    [leftExpr, rightExpr] -> do
+      KnownInt leftValue <- evalExpr context leftExpr
+      KnownInt rightValue <- evalExpr context rightExpr
+      pure (KnownInt (operation leftValue rightValue))
+    _ -> Nothing
+
+dropDictionaryArgument :: [CoreExpr] -> [CoreExpr]
+dropDictionaryArgument args =
+  case args of
+    _dictionary : valueArgs@[_, _] -> valueArgs
+    _ -> args
+
+lookupLocalValue :: EvalContext -> Var -> Maybe KnownValue
+lookupLocalValue context binder =
+  lookup binder (evalLocalBindings context)
+
+lookupTopLevelValue :: EvalContext -> String -> Maybe KnownValue
+lookupTopLevelValue context bindingName
+  | Set.member bindingName (evalActiveBindings context) = Nothing
+  | otherwise = do
+      bindingExpr <- Map.lookup bindingName (evalTopLevelBindings context)
+      evalExpr
+        context
+          { evalActiveBindings = Set.insert bindingName (evalActiveBindings context)
+          }
+        bindingExpr
 
 exactExpr :: String -> RenderedExpr
 exactExpr code = RenderedExpr {renderedCode = code, renderedLossy = False}

@@ -1,6 +1,0 @@
-@add = add_root
-&! @add_root ~ (Num{0} Num{y}) Num{y}
-&! @add_root ~ (Num{x} Num{y}) (add Num{(x - 1)} Num{(y + 1)})
-
-@main = add_root
-&! @add_root ~ (Num{2} Num{3})

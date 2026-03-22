@@ -1,0 +1,3 @@
+@inc = ($([+1] x) x)
+@myTopVal = 42
+@main = 42

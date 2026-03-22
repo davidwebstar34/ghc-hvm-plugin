@@ -1,14 +1,15 @@
 cabal-version:       >=1.10
 name:                ghc-hvm-plugin
 version:             0.1.0.0
-synopsis:            Minimal GHC plugin to generate HVM IR
-description:         This project is an experimental plugin that tries to convert Haskell Core into HVM IR.
+synopsis:            Experimental GHC plugin to generate HVM2 from a Core subset
+description:         This project is an experimental GHC plugin that lowers a small subset of Haskell Core to HVM2 terms.
 license:             Apache-2.0
 license-file:        LICENSE
 author:              "David Webster"
 maintainer:          "dwebster182@gmail.com"
 category:            Language
 build-type:          Simple
+tested-with:         GHC == 9.4.8
 
 library
   exposed-modules:     HvmPlugin

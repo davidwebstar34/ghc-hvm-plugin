@@ -1,3 +1,0 @@
-@main = main_root
-&! @main_root ~ (42)
-
